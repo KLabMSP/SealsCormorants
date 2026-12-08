@@ -1,141 +1,154 @@
-#' Calculating seal or cormorant predation index
-#'
-#' This function extracts seal or cormorant predation index based on year and location. Count data has to contain the columns lat, long, year and count. The dataset for which to extract values has to contain the columns lat, long and year. Species has to be 'cormorant' or 'grey_seal'.
+#' Load the water mask used for predation indices (water = 1, land = NA)
+#' Read it once per session and pass it to predation_kernels() / predation_index().
 #' @export
-#' @examples
-#' dataframe.extract = data.frame(year = 2023, long = 16.68711, lat = 57.50516)
-#' dataframe.counts = load_cormorant_census_counts()
-#' dataframe.counts = subset(dataframe.counts, year == 2023)
-#' species = "cormorant"
-#' predation = predation_index(dataframe.counts, dataframe.extract, species)
-
-
-predation_index <- function(dataframe.counts, dataframe.extract, species){
-
-
-  # check format of data frames
-  if(sum(names(dataframe.counts) %in% c("long", "lat", "year", "count")) != 4) return(print("Count data has to contain the columns lat, long, year and count. Try again!"))
-  if(sum(names(dataframe.extract) %in% c("long", "lat", "year")) != 3) return(print("The dataset for which to extract values has to contain the columns lat, long and year. Try again!"))
-
-  # smooth paras
-  if(species == "cormorant") max_dist = 30000
-  if(species == "grey_seal") max_dist = 60000
-  if(!(species %in% c("cormorant", "grey_seal"))) return(print("Species has to be 'cormorant' or 'grey_seal'. Try again!"))
-
-
-  sigma = max_dist/		2.576 # 99% of data contained within
-
-  land = terra::rast("//storage-ua.slu.se/research$/Aqua/Områdesskydd och havsplanering/GIS-filer/baltic_sea_bathymetry_database/BSBD_0.9.6_250m/BSBD_0.9.6_250m.tif")
+load_water_mask = function(path = "//storage-ua.slu.se/research$/Aqua/Områdesskydd och havsplanering/GIS-filer/baltic_sea_bathymetry_database/BSBD_0.9.6_250m/BSBD_0.9.6_250m.tif"){
+  land = terra::rast(path)
   land = terra::crop(land, terra::ext(4.25e+06, 5.45e+06, 3.3e+06, 5e+06))
-  land = as.numeric(land < 0)
-  terra::values(land)[terra::values(land) == 0] = NA
-
-  # years
-  years = sort(unique(dataframe.extract$year))
-  if(sum(years %in% dataframe.counts$year) != length(years)) return(print("You do not have count data for these years. Try again!"))
-
-  extract.res = data.frame()
+  land = terra::ifel(land < 0, 1, NA)
+  land
+}
 
 
-
-  for(y in years){
-
-    print(paste("Year", y,  "- year", which(y == years), "of", length(years)))
-
-    # subset to counts
-    counts.y = subset(dataframe.counts, year == y)
-    extract.y = subset(dataframe.extract, year == y)
-
-    # subset to colonies/haul-outs within max distance to speed up calculations
-    within.dist =
-      rowSums(
-      sapply(
-        data.frame(
-          t(
-            sf::st_distance(
-              sf::st_as_sf(extract.y[,c("lat", "long")], coords = c("long","lat"), crs = 4326),
-              sf::st_as_sf(counts.y[,c("lat", "long")], coords = c("long","lat"), crs = 4326)
-            )
-          )
-        ),
-        as.numeric) <= max_dist
-      ) > 0
-
-    counts.y = counts.y[within.dist == TRUE,]
-
-    # for displaying progress
-    tot.progr = nrow(counts.y)
-    current.progr = 0
-    seq.to.print = round(seq(1, tot.progr, length.out = 50))
+# helper: x/y of the nearest water cell (in the CRS of land) within radius, NA if none
+nearest_water = function(land, xy, radius){
+  out = matrix(NA_real_, nrow(xy), 2, dimnames = list(NULL, c("x", "y")))
+  cells = terra::cellFromXY(land, xy)
+  inwater = !is.na(cells)
+  inwater[inwater] = !is.na(terra::extract(land, cells[inwater])[, 1])
+  out[inwater, ] = terra::xyFromCell(land, cells[inwater])
+  for(i in which(!inwater)){
+    e = terra::ext(xy[i, 1] - radius, xy[i, 1] + radius, xy[i, 2] - radius, xy[i, 2] + radius)
+    if(is.null(terra::intersect(e, terra::ext(land)))) next
+    w = terra::crds(terra::crop(land, e), na.rm = TRUE)
+    if(nrow(w) == 0) next
+    d = sqrt((w[, 1] - xy[i, 1])^2 + (w[, 2] - xy[i, 2])^2)
+    if(min(d) <= radius) out[i, ] = w[which.min(d), ]
+  }
+  out
+}
 
 
-    # fix coordinates to match map
-    locs = sf::st_as_sf(counts.y, coords = c("long", "lat"), crs = 4326)
-    locs = sf::st_transform(locs, terra::crs(land))
+# helper: project lat/long data frame to x/y in the CRS of land
+project_xy = function(df, land){
+  v = terra::vect(as.data.frame(df[, c("long", "lat")]), geom = c("long", "lat"), crs = "EPSG:4326")
+  terra::crds(terra::project(v, terra::crs(land)))
+}
 
 
-    # empty raster for adding new values
-    tot = land; terra::values(tot) = 0
+#' Normalised distance kernels for colonies/haul-outs
+#'
+#' The slow part of predation_index(). For every unique colony/haul-out (lat/long in dataframe.counts)
+#' it computes the kernel once (independent of year and count), scaled so it sums to 1 over all
+#' water cells, and stores its value (per m2) at every unique location in dataframe.extract.
+#' Returns a matrix: rows = sites, columns = extraction locations.
+#' @export
+predation_kernels = function(dataframe.counts, dataframe.extract, species, land = load_water_mask(),
+                             search_radius = 10000, verbose = TRUE){
 
-    for(l in 1:nrow(counts.y)){
-      if(species == "cormorant") dists = terra::distance(land, terra::vect(locs)[l,], rasterize = TRUE) # calculate distances from colony (assume can fly over land)
-      if(species == "grey_seal"){ # calculate distances from haul-out site (only travel by water)
+  if(!(species %in% c("cormorant", "grey_seal"))) stop("Species has to be 'cormorant' or 'grey_seal'.")
+  max_dist = if(species == "cormorant") 30000 else 60000
+  sigma = max_dist / 2.576 # 99% of a 1D normal within max_dist (in 2D only ~96%; truncated and renormalised anyway)
+  cell_area = prod(terra::res(land)) # 250*250 m2
 
-        # move to closest location in water
-        loc = locs[l,]
-        cell = terra::extract(land, loc, search_radius = 10000)[2,3]
+  # unique sites and extraction locations
+  sites = unique(as.data.frame(dataframe.counts)[, c("long", "lat")])
+  pts = unique(as.data.frame(dataframe.extract)[, c("long", "lat")])
+  site_key = paste(sites$long, sites$lat)
+  pt_key = paste(pts$long, pts$lat)
 
-        # calculate distance excluding land
-        terra::values(land)[cell] = 2
-        dists = terra::costDist(land, target = 2)
-        terra::values(land)[cell] = 1
+  # values are read at the nearest water cell (same as extract(..., search_radius) on the total map)
+  pt_xy = nearest_water(land, project_xy(pts, land), search_radius)
 
-      }
+  # seals travel by water: move haul-outs on land to the nearest water cell
+  site_xy = project_xy(sites, land)
+  if(species == "grey_seal") site_xy = nearest_water(land, site_xy, search_radius)
 
-      # density as a function of distance
-      pred.index = dists
-      terra::values(pred.index) = (dnorm(terra::values(dists), 0, sigma)/dnorm(0, 0, sigma)) # function of distance
-      pred.index[terra::values(dists) > max_dist] = 0 # always zero beyond max distance
+  K = matrix(0, nrow(sites), nrow(pts), dimnames = list(site_key, pt_key))
+  K[, is.na(pt_xy[, 1])] = NA # extraction points with no water within search_radius
 
+  # only sites that can reach an extraction point (water distance >= straight-line distance)
+  ok_pt = which(!is.na(pt_xy[, 1]))
+  reach = sapply(seq_len(nrow(sites)), function(i){
+    if(is.na(site_xy[i, 1]) || length(ok_pt) == 0) return(FALSE)
+    any(sqrt((pt_xy[ok_pt, 1] - site_xy[i, 1])^2 + (pt_xy[ok_pt, 2] - site_xy[i, 2])^2) <= max_dist + 500)
+  })
+  if(species == "grey_seal") K[is.na(site_xy[, 1]), ] = NA # haul-out with no water within search_radius
 
+  todo = which(reach)
+  for(j in seq_along(todo)){
+    i = todo[j]
+    if(verbose && (j %% 10 == 0 || j == length(todo))) message("Site ", j, " of ", length(todo))
 
-      # set land to NA
-      terra::values(pred.index)[is.na(terra::values(land))] = NA
+    # a path of <= max_dist never leaves this box, so cropping does not change the result
+    d = max_dist + 1000
+    r = terra::crop(land, terra::ext(site_xy[i, 1] - d, site_xy[i, 1] + d, site_xy[i, 2] - d, site_xy[i, 2] + d))
 
-      # scaling factor by colony/haul-out count so that numbers add up
-      count.scaling = as.numeric(counts.y$count[l])/sum(terra::values(pred.index), na.rm = T)
-      pred.index = (pred.index*count.scaling) # apply scaling
-
-
-      # recalculate to per m2
-      pred.index = pred.index/(250*250)
-
-
-      # add values to total map
-      tot = tot + pred.index
-
-      # show progress
-      current.progr = current.progr + 1
-      if(current.progr %in% seq.to.print) print(paste(round((current.progr/tot.progr)*100), "% done"))
-
-
+    if(species == "cormorant"){ # straight line, may fly over land
+      dists = terra::distance(r, terra::vect(site_xy[i, , drop = FALSE], crs = terra::crs(land)), rasterize = TRUE)
+    }
+    if(species == "grey_seal"){ # by water only
+      tgt = r
+      tgt[terra::cellFromXY(r, site_xy[i, , drop = FALSE])] = 2
+      dists = terra::costDist(tgt, target = 2)
     }
 
-    # set land to NA
-    terra::values(tot)[is.na( terra::values(land))] = NA
+    k = exp(-dists^2 / (2 * sigma^2))               # = dnorm(d, 0, sigma) / dnorm(0, 0, sigma)
+    k = terra::ifel(dists > max_dist, 0, k)          # zero beyond max distance
+    k = terra::mask(k, r)                            # land = NA
+    k = k / terra::global(k, "sum", na.rm = TRUE)[1, 1] / cell_area # sums to 1 individual; per m2
 
-    # fix coordinates for extraction to match map
-    locs = sf::st_as_sf(extract.y, coords = c("long", "lat"), crs = 4326)
-    locs = sf::st_transform(locs, terra::crs(land))
-
-    # extract values and add to dataframe
-    if(nrow(extract.y) > 1) extract.y$predation = terra::extract(tot, locs, search_radius = 10000)$BSBD_0.9.6_250m
-    if(nrow(extract.y) == 1) extract.y$predation = terra::extract(tot, locs, search_radius = 10000)$BSBD_0.9.6_250m[1]
-    extract.res = rbind(extract.res, extract.y)
-
+    inbox = ok_pt[pt_xy[ok_pt, 1] > terra::xmin(r) & pt_xy[ok_pt, 1] < terra::xmax(r) &
+                    pt_xy[ok_pt, 2] > terra::ymin(r) & pt_xy[ok_pt, 2] < terra::ymax(r)]
+    if(length(inbox) == 0) next
+    v = terra::extract(k, pt_xy[inbox, , drop = FALSE])[, 1]
+    v[is.na(v)] = 0 # water cells the seal cannot reach
+    K[i, inbox] = v
   }
 
+  K
+}
 
-  return(extract.res)
 
+#' Calculating seal or cormorant predation index
+#'
+#' Count data has to contain the columns lat, long, year and count. The dataset for which to extract
+#' values has to contain the columns lat, long and year. Species has to be 'cormorant' or 'grey_seal'.
+#' Pass `kernels` from predation_kernels() to skip the slow part when calling the function many times
+#' with the same sites and locations (e.g. different counts per area).
+#' @export
+#' @examples
+#' land = load_water_mask()
+#' dataframe.extract = data.frame(year = 2023, long = 16.68711, lat = 57.50516)
+#' dataframe.counts = subset(load_cormorant_census_counts(), year == 2023)
+#' predation = predation_index(dataframe.counts, dataframe.extract, "cormorant", land = land)
+predation_index = function(dataframe.counts, dataframe.extract, species, land = NULL, kernels = NULL,
+                           search_radius = 10000, verbose = TRUE){
+
+  if(!all(c("long", "lat", "year", "count") %in% names(dataframe.counts))) stop("Count data has to contain the columns lat, long, year and count.")
+  if(!all(c("long", "lat", "year") %in% names(dataframe.extract))) stop("The dataset for which to extract values has to contain the columns lat, long and year.")
+  if(!(species %in% c("cormorant", "grey_seal"))) stop("Species has to be 'cormorant' or 'grey_seal'.")
+  years = sort(unique(dataframe.extract$year))
+  if(!all(years %in% dataframe.counts$year)) stop("You do not have count data for these years: ",
+                                                  paste(setdiff(years, dataframe.counts$year), collapse = ", "))
+
+  if(is.null(kernels)){
+    if(is.null(land)) land = load_water_mask()
+    kernels = predation_kernels(dataframe.counts, dataframe.extract, species, land, search_radius, verbose)
+  }
+
+  site_key = paste(dataframe.counts$long, dataframe.counts$lat)
+  pt_key = paste(dataframe.extract$long, dataframe.extract$lat)
+  if(!all(site_key %in% rownames(kernels)) || !all(pt_key %in% colnames(kernels)))
+    stop("kernels do not cover all sites/locations: run predation_kernels() on all of them.")
+
+  # predation = sum over sites of count * kernel, per year
+  dataframe.extract$predation = NA_real_
+  for(y in years){
+    cy = dataframe.counts$year == y
+    ey = dataframe.extract$year == y
+    dataframe.extract$predation[ey] =
+      as.vector(as.numeric(dataframe.counts$count[cy]) %*% kernels[site_key[cy], pt_key[ey], drop = FALSE])
+  }
+
+  dataframe.extract
 }
