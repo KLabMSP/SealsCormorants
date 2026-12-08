@@ -4,15 +4,25 @@
 \alias{predation_index}
 \title{Calculating seal or cormorant predation index}
 \usage{
-predation_index(dataframe.counts, dataframe.extract, species)
+predation_index(
+  dataframe.counts,
+  dataframe.extract,
+  species,
+  land = NULL,
+  kernels = NULL,
+  search_radius = 10000,
+  verbose = TRUE
+)
 }
 \description{
-This function extracts seal or cormorant predation index based on year and location. Count data has to contain the columns lat, long, year and count. The dataset for which to extract values has to contain the columns lat, long and year. Species has to be 'cormorant' or 'grey_seal'.
+Count data has to contain the columns lat, long, year and count. The dataset for which to extract
+values has to contain the columns lat, long and year. Species has to be 'cormorant' or 'grey_seal'.
+Pass \code{kernels} from predation_kernels() to skip the slow part when calling the function many times
+with the same sites and locations (e.g. different counts per area).
 }
 \examples{
+land = load_water_mask()
 dataframe.extract = data.frame(year = 2023, long = 16.68711, lat = 57.50516)
-dataframe.counts = load_cormorant_census_counts()
-dataframe.counts = subset(df_data, year == 2023)
-species = "cormorant"
-predation = predation_index(dataframe.counts, dataframe.extract, species)
+dataframe.counts = subset(load_cormorant_census_counts(), year == 2023)
+predation = predation_index(dataframe.counts, dataframe.extract, "cormorant", land = land)
 }
